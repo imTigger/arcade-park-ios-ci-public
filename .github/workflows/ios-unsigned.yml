@@ -1,0 +1,130 @@
+# 把 BuildIOS 匯出的 Xcode 專案編成未簽章的 IPA。
+#
+# 這份檔案放在一個只裝它的 GitHub repo 裡（.github/workflows/ios-unsigned.yml），不跟著專案走：
+# 專案在 Unity VCS 上，CI 這邊只拿 tools/build-ios.sh 上傳的 Xcode 專案。Unity 不在 CI 上跑，
+# 所以這裡不需要 Unity 授權，也不用冷啟動匯入幾千張貼圖。
+#
+# 這個 repo 是**公開**的：公開 repo 的 macOS runner 不計分鐘數，私有的照 10 倍計，免費額度幾次就用完。
+# 代價是 release、artifact、log 任何人都看得到，所以：
+#   - 進出的遊戲檔案（Xcode 專案、IPA、xcodebuild 的完整 log）一律用 IOS_CI_TRANSFER_KEY 加密，
+#     本機的 build-ios.sh 加密上傳、解密抓回。release 在 run 期間是公開可下載的，artifact 任何登入的人都能抓。
+#   - log 裡不印檔名、錯誤內容或 xcodebuild 輸出：錯誤行會帶出原始碼路徑和片段。失敗時看加密的完整 log。
+#   - 簽章用的 secret 不放這裡；App Store 候選版走私有的 ios-app-store.yml。
+#
+# 部署和更新這份檔案的方法見 DEPLOY.md「iOS 試玩版」。
+name: iOS unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "放 Xcode 專案的 release tag（build-ios.sh 給的）"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      IOS_CI_TRANSFER_KEY: ${{ secrets.IOS_CI_TRANSFER_KEY }}
+    steps:
+      - name: Pick Xcode
+        # runner 上同時裝了好幾版 Xcode，預設的不一定是最新的。挑最新的正式版（排除 beta／RC）。
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|release_candidate|_rc' | sort -V | tail -1)
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+
+      # 本機 build-ios.sh 用 OpenSSL 3 加密；macOS 內建的 /usr/bin/openssl 是 LibreSSL，
+      # 金鑰推導的參數要對得上，所以指定 Homebrew 的 openssl@3。
+      - name: Pick OpenSSL
+        run: |
+          : "${IOS_CI_TRANSFER_KEY:?Missing IOS_CI_TRANSFER_KEY secret}"
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          "$OPENSSL" version
+          echo "OPENSSL=$OPENSSL" >> "$GITHUB_ENV"
+
+      - name: Download Xcode project
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'xcode-project.tar.gz.enc'
+          "$OPENSSL" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -pass env:IOS_CI_TRANSFER_KEY \
+            -in xcode-project.tar.gz.enc | tar xzf -
+          rm xcode-project.tar.gz.enc
+
+      - name: Build
+        working-directory: iOSBuild
+        # 完整輸出幾十 MB，只寫進 log（下面加密後當 artifact 上傳）。公開 log 上只印結果，不印錯誤行。
+        run: |
+          if ! xcodebuild build \
+            -project Unity-iPhone.xcodeproj \
+            -scheme Unity-iPhone \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/derived" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            > "$RUNNER_TEMP/xcodebuild.log" 2>&1; then
+            echo "BUILD FAILED: $(grep -c 'error:' "$RUNNER_TEMP/xcodebuild.log") error line(s); details are in the encrypted xcodebuild log."
+            exit 1
+          fi
+          echo "BUILD SUCCEEDED"
+
+      # Unity 預先編好的 UnityRuntime.framework 帶著 linker 加的 ad-hoc 簽章（flags 0x20002）。
+      # 關掉簽章時 Xcode 不會換掉它，Impactor（apple-codesign）重簽時又照著舊簽章推設定，
+      # 結果 iPhone 拒裝：「Failed to verify code signature of …/UnityRuntime.framework : 0xe8008019」。
+      # 只拆成單一架構沒用；拿掉舊簽章、讓它和 UnityFramework 一樣是未簽章的狀態就裝得上（2026-10-18 實測）。
+      - name: Package IPA
+        run: |
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$RUNNER_TEMP"/derived/Build/Products/Release-iphoneos/*.app "$RUNNER_TEMP/ipa/Payload/"
+          for fw in "$RUNNER_TEMP"/ipa/Payload/*.app/Frameworks/*.framework; do
+            bin="$fw/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$fw/Info.plist")"
+            codesign --remove-signature "$bin" 2>/dev/null || true
+            rm -rf "$fw/_CodeSignature"
+          done
+          # macOS zip 曾漏掉 UTF-8 旗標：1 個繁體中文 bundle 經 Impactor 解包後變成亂碼，
+          # Localization 預載失敗，整個介面退回英文原文（連 NOT COLLECTED 的 ? 覆寫也失效）。
+          python3 - <<'PY'
+          import os, stat, zipfile
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "ipa"
+          with zipfile.ZipFile(root / "ArcadePark-unsigned.ipa", "w", zipfile.ZIP_DEFLATED) as archive:
+              for path in sorted((root / "Payload").rglob("*")):
+                  name = path.relative_to(root).as_posix()
+                  if path.is_symlink():
+                      entry = zipfile.ZipInfo(name)
+                      entry.create_system = 3
+                      entry.external_attr = (stat.S_IFLNK | 0o777) << 16
+                      archive.writestr(entry, os.readlink(path).encode("utf-8"))
+                  else:
+                      archive.write(path, name)
+          PY
+
+      - name: Encrypt outputs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          for name in ipa/ArcadePark-unsigned.ipa xcodebuild.log; do
+            [ -f "$RUNNER_TEMP/$name" ] || continue
+            "$OPENSSL" enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -md sha256 -pass env:IOS_CI_TRANSFER_KEY \
+              -in "$RUNNER_TEMP/$name" -out "$RUNNER_TEMP/out/$(basename "$name").enc"
+            rm -f "$RUNNER_TEMP/$name"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ArcadePark-unsigned-ipa
+          path: ${{ runner.temp }}/out/ArcadePark-unsigned.ipa.enc
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xcodebuild-log
+          path: ${{ runner.temp }}/out/xcodebuild.log.enc
+          retention-days: 1
+          if-no-files-found: ignore
